@@ -1,32 +1,18 @@
-# Weather forecasting benchmark
+# Daily-average weather forecasting benchmark
 
-This benchmark measures next-calendar-day average-temperature prediction against two simple baselines.
+The source city CSVs contain hourly timestamps. This harness first aggregates numeric weather observations to UTC calendar-day means, retaining only days with at least 18 distinct hourly observations by default.
 
-Methods:
-- Persistence: tomorrow's temperature equals today's observed average temperature.
-- Seasonal naive: tomorrow's temperature equals the observed temperature on the same calendar date one year earlier.
-- City-specific XGBoost: trained on the chronological training portion of each city's time series.
+It predicts the next UTC calendar day's mean temperature_2m using:
+- persistence: current UTC day's mean temperature;
+- seasonal naive: mean temperature on the same calendar date one year earlier;
+- city-specific XGBoost using current-day daily weather aggregates, lagged temperature, rolling temperature, and known target-day calendar features.
 
-## Run on Kaggle
+## Kaggle run
 
-Attach the original dataset to a Kaggle notebook. Then run:
+    python benchmarks/run_benchmarks.py --data-root /kaggle/input/datasets/mukeshdevrath007/indian-5000-cities-weather-data --output-dir /kaggle/working/weather-benchmark-daily --max-cities 25
 
-    python benchmarks/run_benchmarks.py --data-root /kaggle/input/indian-5000-cities-weather-data --output-dir /kaggle/working/weather-benchmark --max-cities 25
+The current-day aggregate predictors assume the forecast is issued **after the current UTC day has completed**. If the product must forecast earlier, current-day full-day aggregates are unavailable and the feature/forecast-origin design must change.
 
-Start with 25 cities as a pilot. Verify the actual Kaggle mount path first; pass that path if it differs. Run a single city with:
+Outputs: per_city_results.csv, model_summary.csv, and run_metadata.json.
 
-    python benchmarks/run_benchmarks.py --data-root /kaggle/input/indian-5000-cities-weather-data --output-dir /kaggle/working/weather-benchmark-jaipur --cities jaipur
-
-## Outputs
-
-- per_city_results.csv: per-city metrics for each method.
-- model_summary.csv: aggregate median/mean errors and timing.
-- run_metadata.json: data discovery, split definition, completed cities and failures.
-
-## Methodology and limitations
-
-The original training notebook computes its MAE against the temperature in the same processed row. That score does not, by itself, establish next-day forecasting performance. This harness explicitly shifts the label to the next calendar day, uses chronological evaluation, and rejects date gaps when constructing next-day labels.
-
-The three methods are scored on identical test dates for which the one-year seasonal baseline exists. Cities without enough historical coverage are skipped. The initial XGBoost configuration is fixed rather than tuned. The benchmark does not upload models or alter production artifacts.
-
-Before interpreting results, verify that numeric weather fields in each CSV are genuinely available at forecast issuance time. Current-day observed weather is allowed only if the forecast is generated after those observations are available. Do not compare these results directly with the old same-row MAE.
+Do not compare results from the earlier hourly-row/deduplicate benchmark with this daily-mean benchmark; they measure different targets.
