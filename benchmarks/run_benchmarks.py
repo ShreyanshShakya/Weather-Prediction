@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Leakage-aware next-day temperature benchmark for Kaggle city CSV files."""
+from __future__ import annotations
+import argparse, json, logging, re, time
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from xgboost import XGBRegressor
+
+LOG = logging.getLogger("weather_benchmark")
+DATE_COLS = ("date", "datetime", "time")
+TEMP_COLS = ("tavg", "temperature_2m", "avg_temp", "average_temperature")
+
+def city_id(path: Path) -> str:
+    value = re.sub(r"[_-](daily|weather|data).*$", "", path.stem.lower())
+    return re.sub(r"[^a-z0-9]+", "_", value).strip("_") or path.parent.name.lower()
+
+def load_city(paths: list[Path]) -> pd.DataFrame:
+    parts = []
+    for path in paths:
+        frame = pd.read_csv(path, low_memory=False)
+        dc = next((c for c in DATE_COLS if c in frame.columns), None)
+        tc = next((c for c in TEMP_COLS if c in frame.columns), None)
+        if dc is None or tc is None:
+            LOG.warning("Skipping %s: no recognized date/temperature column", path)
+            continue
+        frame = frame.copy()
+        frame["__date"] = pd.to_datetime(frame[dc], errors="coerce").dt.normalize()
+        frame["__temp"] = pd.to_numeric(frame[tc], errors="coerce")
+        frame = frame.dropna(subset=["__date", "__temp"])
+        parts.append(frame)
+    if not parts:
+        return pd.DataFrame()
+    return (pd.concat(parts, ignore_index=True, sort=False)
+            .sort_values("__date").drop_duplicates("__date", keep="last").reset_index(drop=True))
+
+def supervised(data: pd.DataFrame):
+    d = data.sort_values("__date").reset_index(drop=True)
+    dates = pd.to_datetime(d["__date"])
+    temp = pd.to_numeric(d["__temp"], errors="coerce")
+    numeric = d.select_dtypes(include=[np.number]).drop(columns=["__temp"], errors="ignore")
+    X = numeric.replace([np.inf, -np.inf], np.nan).copy()
+    X.columns = ["observed_" + str(c) for c in X.columns]
+    X["temperature_today"] = temp
+    X["temperature_lag_1"] = temp.shift(1)
+    X["temperature_lag_2"] = temp.shift(2)
+    X["temperature_mean_7d"] = temp.rolling(7, min_periods=7).mean()
+    target_date = dates.shift(-1)
+    X["target_month"] = target_date.dt.month
+    X["target_day_of_year"] = target_date.dt.dayofyear
+    X["target_day_of_week"] = target_date.dt.dayofweek
+    X["target_year"] = target_date.dt.year
+    X["target_doy_sin"] = np.sin(2 * np.pi * X["target_day_of_year"] / 365.25)
+    X["target_doy_cos"] = np.cos(2 * np.pi * X["target_day_of_year"] / 365.25)
+    y = temp.shift(-1)
+    consecutive = (target_date - dates).dt.days.eq(1)
+    valid = consecutive & y.notna() & X.notna().all(axis=1)
+    return (X.loc[valid].reset_index(drop=True), y.loc[valid].reset_index(drop=True),
+            target_date.loc[valid].reset_index(drop=True),
+            temp.loc[valid].reset_index(drop=True))
+
+def metrics(actual, predicted):
+    return {"mae_c": float(mean_absolute_error(actual, predicted)),
+            "rmse_c": float(np.sqrt(mean_squared_error(actual, predicted))),
+            "r2": float(r2_score(actual, predicted)) if len(actual) > 1 else float("nan")}
+
+def evaluate(city, data, test_fraction):
+    X, y, target_dates, current_temp = supervised(data)
+    if len(X) < 120:
+        LOG.warning("%s: only %d valid rows; skipped", city, len(X))
+        return []
+    split = int(len(X) * (1 - test_fraction))
+    if split < 60 or len(X) - split < 20:
+        LOG.warning("%s: insufficient train/test rows", city)
+        return []
+    Xtr, Xte = X.iloc[:split], X.iloc[split:]
+    ytr, yte = y.iloc[:split], y.iloc[split:]
+    dates = pd.to_datetime(target_dates.iloc[split:])
+    lookup = pd.Series(data["__temp"].to_numpy(), index=pd.to_datetime(data["__date"]).dt.normalize())
+    seasonal = (dates - pd.DateOffset(years=1)).map(lookup)
+    common = seasonal.notna().to_numpy()
+    if common.sum() < 10:
+        LOG.warning("%s: insufficient one-year history; skipped", city)
+        return []
+    actual = yte.to_numpy()[common]
+    persistence = current_temp.iloc[split:].to_numpy()[common]
+    rows = []
+    for name, pred in (("persistence", persistence), ("seasonal_naive_1y", seasonal.to_numpy()[common])):
+        rows.append({"city": city, "model": name, **metrics(actual, pred),
+                     "n_train": split, "n_test_common": int(common.sum()),
+                     "train_seconds": 0.0, "predict_ms_per_row": 0.0})
+    model = XGBRegressor(n_estimators=500, learning_rate=0.05, max_depth=6,
+        subsample=0.9, colsample_bytree=0.9, objective="reg:squarederror",
+        random_state=42, n_jobs=-1, verbosity=0)
+    t0 = time.perf_counter()
+    model.fit(Xtr, ytr)
+    train_s = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    prediction = model.predict(Xte)
+    predict_s = time.perf_counter() - t0
+    rows.append({"city": city, "model": "xgboost_city_specific",
+        **metrics(actual, prediction[common]), "n_train": split,
+        "n_test_common": int(common.sum()), "train_seconds": train_s,
+        "predict_ms_per_row": 1000 * predict_s / max(len(Xte), 1)})
+    return rows
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--data-root", type=Path, required=True)
+    p.add_argument("--output-dir", type=Path, default=Path("benchmark-results"))
+    p.add_argument("--max-cities", type=int, default=0)
+    p.add_argument("--test-fraction", type=float, default=0.2)
+    p.add_argument("--cities", nargs="*", default=None)
+    args = p.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not 0.05 <= args.test_fraction <= 0.4:
+        p.error("--test-fraction must be between 0.05 and 0.4")
+    files = sorted(args.data_root.rglob("*.csv"))
+    if not files:
+        raise FileNotFoundError("No CSV files found beneath " + str(args.data_root))
+    groups = {}
+    for f in files:
+        groups.setdefault(city_id(f), []).append(f)
+    selected = sorted(groups)
+    if args.cities:
+        selected = [c for c in selected if c in {x.lower() for x in args.cities}]
+    if args.max_cities:
+        selected = selected[:args.max_cities]
+    if not selected:
+        raise RuntimeError("No cities selected; check data-root and city IDs")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    results, failures = [], []
+    LOG.info("Found %d CSV files / %d city groups; running %d", len(files), len(groups), len(selected))
+    for i, city in enumerate(selected, 1):
+        LOG.info("[%d/%d] %s", i, len(selected), city)
+        try:
+            data = load_city(groups[city])
+            results.extend(evaluate(city, data, args.test_fraction))
+        except Exception as exc:
+            LOG.exception("%s failed", city)
+            failures.append({"city": city, "error": repr(exc)})
+    raw = pd.DataFrame(results)
+    raw.to_csv(args.output_dir / "per_city_results.csv", index=False)
+    if not raw.empty:
+        summary = raw.groupby("model").agg(
+            cities=("city", "nunique"), median_mae_c=("mae_c", "median"),
+            mean_mae_c=("mae_c", "mean"), median_rmse_c=("rmse_c", "median"),
+            median_r2=("r2", "median"), total_test_rows=("n_test_common", "sum"),
+            median_train_seconds=("train_seconds", "median"),
+            median_predict_ms_per_row=("predict_ms_per_row", "median")).reset_index()
+    else:
+        summary = pd.DataFrame()
+    summary.to_csv(args.output_dir / "model_summary.csv", index=False)
+    report = {"data_root": str(args.data_root), "csv_files": len(files),
+        "city_groups": len(groups), "selected_cities": selected,
+        "completed_cities": sorted(raw["city"].unique().tolist()) if not raw.empty else [],
+        "failures": failures, "test_fraction": args.test_fraction,
+        "target": "next calendar day's average temperature",
+        "split": "chronological; last test_fraction of valid supervised rows",
+        "comparison": "all methods scored on identical test rows with one-year seasonal history",
+        "artifacts": ["per_city_results.csv", "model_summary.csv"]}
+    (args.output_dir / "run_metadata.json").write_text(json.dumps(report, indent=2))
+    LOG.info("Done: %d/%d cities completed; %d failures", len(report["completed_cities"]), len(selected), len(failures))
+
+if __name__ == "__main__":
+    main()
