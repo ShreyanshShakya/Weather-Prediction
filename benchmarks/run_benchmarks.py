@@ -74,7 +74,10 @@ def supervised(data: pd.DataFrame):
     X["target_doy_cos"] = np.cos(2 * np.pi * X["target_day_of_year"] / 365.25)
     y = temp.shift(-1)
     consecutive = (target_date - dates).dt.days.eq(1)
-    valid = consecutive & y.notna() & X.notna().all(axis=1)
+    # Weather predictors may be missing or entirely unavailable for a city.
+    # Keep rows based only on the target and required temperature/calendar history.
+    required_features = TEMP_HISTORY + CALENDAR
+    valid = consecutive & y.notna() & X[required_features].notna().all(axis=1)
     X = X.loc[valid].reset_index(drop=True)
     y = y.loc[valid].reset_index(drop=True)
     target_date = target_date.loc[valid].reset_index(drop=True)
@@ -114,8 +117,20 @@ def evaluate(city, data, test_fraction):
     if split < 60 or len(X) - split < 20:
         LOG.warning("%s: insufficient train/test rows", city)
         return []
-    Xtr, Xte = X.iloc[:split], X.iloc[split:]
+    Xtr, Xte = X.iloc[:split].copy(), X.iloc[split:].copy()
     ytr, yte = y.iloc[:split], y.iloc[split:]
+
+    # Fit preprocessing on training data only. Drop city-specific weather columns
+    # that have no observations in the training period; median-impute the rest.
+    requested_weather_features = list(weather_features)
+    weather_features = [c for c in requested_weather_features if Xtr[c].notna().any()]
+    dropped_weather_features = [c for c in requested_weather_features if c not in weather_features]
+    if weather_features:
+        weather_medians = Xtr[weather_features].median()
+        Xtr.loc[:, weather_features] = Xtr[weather_features].fillna(weather_medians)
+        Xte.loc[:, weather_features] = Xte[weather_features].fillna(weather_medians)
+    weather_imputed_train = int(X.iloc[:split][weather_features].isna().sum().sum()) if weather_features else 0
+    weather_imputed_test = int(X.iloc[split:][weather_features].isna().sum().sum()) if weather_features else 0
     dates = pd.to_datetime(target_dates.iloc[split:])
     lookup = pd.Series(data["__temp"].to_numpy(), index=pd.to_datetime(data["__date"]).dt.normalize())
     seasonal = (dates - pd.DateOffset(years=1)).map(lookup)
@@ -126,10 +141,18 @@ def evaluate(city, data, test_fraction):
     actual = yte.to_numpy()[common]
     persistence = current_temp.iloc[split:].to_numpy()[common]
     rows = []
+    preprocessing_audit = {
+        "n_weather_features_requested": len(requested_weather_features),
+        "n_weather_features_used": len(weather_features),
+        "dropped_all_missing_weather_features": "|".join(dropped_weather_features),
+        "weather_missing_values_imputed_train": weather_imputed_train,
+        "weather_missing_values_imputed_test": weather_imputed_test,
+    }
     for name, pred in (("persistence", persistence), ("seasonal_naive_1y", seasonal.to_numpy()[common])):
         rows.append({"city": city, "model": name, **metrics(actual, pred),
                      "n_features": 0, "n_train": split, "n_test_common": int(common.sum()),
-                     "train_seconds": 0.0, "predict_ms_per_row": 0.0})
+                     "train_seconds": 0.0, "predict_ms_per_row": 0.0,
+                     **preprocessing_audit})
     weather = weather_features
     temp_history = TEMP_HISTORY
     calendar = CALENDAR
@@ -142,6 +165,7 @@ def evaluate(city, data, test_fraction):
     for name, features in variants:
         row = fit_ablation(city, name, features, Xtr, Xte, ytr, actual, common, split)
         if row is not None:
+            row.update(preprocessing_audit)
             rows.append(row)
     return rows
 
@@ -222,6 +246,15 @@ def main():
                      "full_features_xgb": "temperature history + weather + calendar"},
         "split": "chronological; last test_fraction of valid daily supervised rows",
         "comparison": "same city-specific chronological split and common test dates across all methods",
+        "missing_weather_policy": {
+            "row_validity": "weather predictor missingness does not remove target rows; target, temperature-history, and calendar fields must be valid",
+            "all_missing_columns": "drop weather columns with no non-null values in the training partition, separately per city",
+            "partial_missing_values": "median-impute using training-partition medians only; apply unchanged medians to test",
+            "zero_imputation": "not used",
+            "audit_fields": ["n_weather_features_requested", "n_weather_features_used",
+                            "dropped_all_missing_weather_features",
+                            "weather_missing_values_imputed_train", "weather_missing_values_imputed_test"]
+        },
         "artifacts": ["per_city_results.csv", "model_summary.csv"]}
     (args.output_dir / "run_metadata.json").write_text(json.dumps(report, indent=2))
     LOG.info("Done: %d/%d cities completed; %d failures", len(report["completed_cities"]), len(selected), len(failures))
