@@ -1,18 +1,29 @@
-# Daily-average weather forecasting benchmark
+# Daily-average weather forecasting: feature ablation
 
-The source city CSVs contain hourly timestamps. This harness first aggregates numeric weather observations to UTC calendar-day means, retaining only days with at least 18 distinct hourly observations by default.
+Source files contain hourly weather observations. The benchmark aggregates to UTC daily values, requiring at least 18 distinct hourly observations per day. Precipitation, rain, and snowfall are summed; other numeric weather fields are averaged.
 
-It predicts the next UTC calendar day's mean temperature_2m using:
-- persistence: current UTC day's mean temperature;
-- seasonal naive: mean temperature on the same calendar date one year earlier;
-- city-specific XGBoost using current-day daily weather aggregates, lagged temperature, rolling temperature, and known target-day calendar features.
+Target: next UTC calendar day's mean temperature.
+
+## Models compared
+
+- persistence: current-day mean temperature, untrained baseline;
+- seasonal_naive_1y: mean temperature on the same calendar date one year earlier;
+- temperature_history_xgb: current-day mean temperature, 1- and 2-day lags, 7-day rolling mean and standard deviation;
+- weather_only_xgb: daily weather fields excluding target temperature, with no temperature-history or calendar predictors;
+- calendar_only_xgb: known target-day calendar features only;
+- full_features_xgb: temperature history + weather + calendar.
+
+Each XGBoost variant uses the same fixed configuration, chronological split, and common test dates within each city. This is a controlled feature-group ablation, not hyperparameter optimization.
 
 ## Kaggle run
 
-    python benchmarks/run_benchmarks.py --data-root /kaggle/input/datasets/mukeshdevrath007/indian-5000-cities-weather-data --output-dir /kaggle/working/weather-benchmark-daily --max-cities 25
+    python benchmarks/run_benchmarks.py --data-root /kaggle/input/datasets/mukeshdevrath007/indian-5000-cities-weather-data --output-dir /kaggle/working/weather-feature-ablation --max-cities 25 --min-hours-per-day 18
 
-The current-day aggregate predictors assume the forecast is issued **after the current UTC day has completed**. If the product must forecast earlier, current-day full-day aggregates are unavailable and the feature/forecast-origin design must change.
+Forecast-origin assumption: the forecast is issued after the current UTC day has completed, so current-day daily aggregates are available. If the deployed product forecasts earlier, redesign predictors using only information available at that time.
 
-Outputs: per_city_results.csv, model_summary.csv, and run_metadata.json.
+Outputs:
+- per_city_results.csv: per-city metrics and MAE improvement versus persistence;
+- model_summary.csv: aggregate metrics and city win counts;
+- run_metadata.json: split, coverage threshold, feature groups, and run scope.
 
-Do not compare results from the earlier hourly-row/deduplicate benchmark with this daily-mean benchmark; they measure different targets.
+Do not compare these results directly with the earlier hourly-row benchmark.
