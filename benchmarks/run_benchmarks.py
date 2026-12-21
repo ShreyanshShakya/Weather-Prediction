@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Leakage-aware next-day temperature benchmark for Kaggle city CSV files."""
+"""Daily-average next-day temperature benchmark for hourly Kaggle city CSVs."""
 from __future__ import annotations
 import argparse, json, logging, re, time
 from pathlib import Path
@@ -10,13 +10,14 @@ from xgboost import XGBRegressor
 
 LOG = logging.getLogger("weather_benchmark")
 DATE_COLS = ("date", "datetime", "time")
-TEMP_COLS = ("tavg", "temperature_2m", "avg_temp", "average_temperature")
+TEMP_COLS = ("temperature_2m", "tavg", "avg_temp", "average_temperature")
 
 def city_id(path: Path) -> str:
     value = re.sub(r"[_-](daily|weather|data).*$", "", path.stem.lower())
     return re.sub(r"[^a-z0-9]+", "_", value).strip("_") or path.parent.name.lower()
 
-def load_city(paths: list[Path]) -> pd.DataFrame:
+def load_city(paths: list[Path], min_hours: int) -> pd.DataFrame:
+    """Aggregate hourly observations to UTC daily means; reject low-coverage days."""
     parts = []
     for path in paths:
         frame = pd.read_csv(path, low_memory=False)
@@ -26,25 +27,35 @@ def load_city(paths: list[Path]) -> pd.DataFrame:
             LOG.warning("Skipping %s: no recognized date/temperature column", path)
             continue
         frame = frame.copy()
-        frame["__date"] = pd.to_datetime(frame[dc], errors="coerce").dt.normalize()
+        frame["__timestamp"] = pd.to_datetime(frame[dc], errors="coerce", utc=True)
+        frame = frame.dropna(subset=["__timestamp"])
+        if frame.empty:
+            continue
+        frame["__date"] = frame["__timestamp"].dt.floor("D")
         frame["__temp"] = pd.to_numeric(frame[tc], errors="coerce")
-        frame = frame.dropna(subset=["__date", "__temp"])
-        parts.append(frame)
+        numeric_cols = [c for c in frame.select_dtypes(include=[np.number]).columns
+                        if c != "__temp" and not str(c).lower().startswith("unnamed")
+                        and str(c).lower() not in {"index", "level_0"}]
+        agg_spec = {"__temp": ("__temp", "mean"), "__hours": ("__timestamp", "nunique")}
+        for col in numeric_cols:
+            agg_spec["feature_" + str(col)] = (col, "mean")
+        agg = frame.groupby("__date").agg(**agg_spec).reset_index()
+        agg = agg[agg["__hours"] >= min_hours]
+        parts.append(agg)
     if not parts:
         return pd.DataFrame()
-    return (pd.concat(parts, ignore_index=True, sort=False)
-            .sort_values("__date").drop_duplicates("__date", keep="last").reset_index(drop=True))
+    daily = pd.concat(parts, ignore_index=True, sort=False)
+    return daily.sort_values("__date").drop_duplicates("__date", keep="last").reset_index(drop=True)
 
 def supervised(data: pd.DataFrame):
     d = data.sort_values("__date").reset_index(drop=True)
     dates = pd.to_datetime(d["__date"])
     temp = pd.to_numeric(d["__temp"], errors="coerce")
-    numeric = d.select_dtypes(include=[np.number]).drop(columns=["__temp"], errors="ignore")
-    X = numeric.replace([np.inf, -np.inf], np.nan).copy()
-    X.columns = ["observed_" + str(c) for c in X.columns]
-    X["temperature_today"] = temp
-    X["temperature_lag_1"] = temp.shift(1)
-    X["temperature_lag_2"] = temp.shift(2)
+    feature_cols = [c for c in d.columns if c.startswith("feature_")]
+    X = d[feature_cols].copy()
+    X["temperature_today_daily_mean"] = temp
+    X["temperature_lag_1d"] = temp.shift(1)
+    X["temperature_lag_2d"] = temp.shift(2)
     X["temperature_mean_7d"] = temp.rolling(7, min_periods=7).mean()
     target_date = dates.shift(-1)
     X["target_month"] = target_date.dt.month
@@ -57,8 +68,7 @@ def supervised(data: pd.DataFrame):
     consecutive = (target_date - dates).dt.days.eq(1)
     valid = consecutive & y.notna() & X.notna().all(axis=1)
     return (X.loc[valid].reset_index(drop=True), y.loc[valid].reset_index(drop=True),
-            target_date.loc[valid].reset_index(drop=True),
-            temp.loc[valid].reset_index(drop=True))
+            target_date.loc[valid].reset_index(drop=True), temp.loc[valid].reset_index(drop=True))
 
 def metrics(actual, predicted):
     return {"mae_c": float(mean_absolute_error(actual, predicted)),
@@ -68,7 +78,7 @@ def metrics(actual, predicted):
 def evaluate(city, data, test_fraction):
     X, y, target_dates, current_temp = supervised(data)
     if len(X) < 120:
-        LOG.warning("%s: only %d valid rows; skipped", city, len(X))
+        LOG.warning("%s: only %d valid daily rows; skipped", city, len(X))
         return []
     split = int(len(X) * (1 - test_fraction))
     if split < 60 or len(X) - split < 20:
@@ -111,11 +121,14 @@ def main():
     p.add_argument("--output-dir", type=Path, default=Path("benchmark-results"))
     p.add_argument("--max-cities", type=int, default=0)
     p.add_argument("--test-fraction", type=float, default=0.2)
+    p.add_argument("--min-hours-per-day", type=int, default=18)
     p.add_argument("--cities", nargs="*", default=None)
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if not 0.05 <= args.test_fraction <= 0.4:
         p.error("--test-fraction must be between 0.05 and 0.4")
+    if not 1 <= args.min_hours_per_day <= 24:
+        p.error("--min-hours-per-day must be between 1 and 24")
     files = sorted(args.data_root.rglob("*.csv"))
     if not files:
         raise FileNotFoundError("No CSV files found beneath " + str(args.data_root))
@@ -135,7 +148,10 @@ def main():
     for i, city in enumerate(selected, 1):
         LOG.info("[%d/%d] %s", i, len(selected), city)
         try:
-            data = load_city(groups[city])
+            data = load_city(groups[city], args.min_hours_per_day)
+            if data.empty:
+                LOG.warning("%s: no daily records after coverage filtering", city)
+                continue
             results.extend(evaluate(city, data, args.test_fraction))
         except Exception as exc:
             LOG.exception("%s failed", city)
@@ -156,8 +172,11 @@ def main():
         "city_groups": len(groups), "selected_cities": selected,
         "completed_cities": sorted(raw["city"].unique().tolist()) if not raw.empty else [],
         "failures": failures, "test_fraction": args.test_fraction,
-        "target": "next calendar day's average temperature",
-        "split": "chronological; last test_fraction of valid supervised rows",
+        "min_hours_per_day": args.min_hours_per_day,
+        "aggregation": "UTC calendar-day mean of hourly observations; days below min_hours_per_day discarded",
+        "target": "next UTC calendar day's mean temperature_2m",
+        "forecast_origin": "after current UTC day completion; current-day daily aggregates are predictors",
+        "split": "chronological; last test_fraction of valid daily supervised rows",
         "comparison": "all methods scored on identical test rows with one-year seasonal history",
         "artifacts": ["per_city_results.csv", "model_summary.csv"]}
     (args.output_dir / "run_metadata.json").write_text(json.dumps(report, indent=2))
